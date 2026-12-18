@@ -13,8 +13,14 @@
 # with apt-utils.
 #
 # Usage:
-#   SD/apt-reindex.sh --repo <fpp-apt checkout> [--dist trixie] \
-#       [--component main] [--gpg-key <id>] [--origin FPP] [--label "FPP apt repo"]
+#   apt-reindex.sh --repo <fpp-apt checkout> [--dist trixie] \
+#       [--gpg-key <id>] [--origin FPP] [--label "FPP apt repo"]
+#
+# Components: each directory under pool/ is one, indexed from that directory
+# only -- pool/main/ is what every FPP version reads; pool/fpp11/ (and later
+# fpp12, ...) holds packages only that FPP version's installer lists, such as
+# a newer drogon that must not reach the players of an earlier version.  A
+# component's packages never appear in another's index.
 #
 # With --gpg-key it writes signed InRelease + Release.gpg (required for a real
 # repo). Without it, the repo is UNSIGNED (clients need [trusted=yes]); TESTING
@@ -23,13 +29,13 @@
 
 set -euo pipefail
 
-REPO=""; DIST="trixie"; COMPONENT="main"; GPG_KEY=""
+REPO=""; DIST="trixie"; GPG_KEY=""
 ORIGIN="FPP"; LABEL="FPP apt repo"
 while [ $# -gt 0 ]; do
     case "$1" in
         --repo)      REPO="$2"; shift 2 ;;
         --dist)      DIST="$2"; shift 2 ;;
-        --component) COMPONENT="$2"; shift 2 ;;
+        --component) echo "apt-reindex: --component is gone: each pool/<component>/ is indexed" >&2; exit 2 ;;
         --gpg-key)   GPG_KEY="$2"; shift 2 ;;
         --origin)    ORIGIN="$2"; shift 2 ;;
         --label)     LABEL="$2"; shift 2 ;;
@@ -46,18 +52,32 @@ command -v dpkg-scanpackages >/dev/null 2>&1 || { echo "apt-reindex: dpkg-scanpa
 # Architectures actually present in the pool (fall back to the standard set).
 ARCHES="$(find "$REPO/pool" -name '*.deb' -exec dpkg-deb -f {} Architecture \; 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ *$//')"
 [ -n "$ARCHES" ] || ARCHES="armhf arm64 amd64"
-echo "==> Re-indexing $REPO  dist=$DIST component=$COMPONENT arches=[$ARCHES]"
-
-# Per-arch Packages index by scanning pool/ (Filename paths come out relative to
-# the repo root, e.g. pool/main/n/nocc/...). --multiversion keeps every version
-# in the index so older releases stay installable (rollback).
 cd "$REPO"
-for arch in $ARCHES; do
-    d="dists/$DIST/$COMPONENT/binary-$arch"
-    mkdir -p "$d"
-    dpkg-scanpackages --multiversion --arch "$arch" pool /dev/null > "$d/Packages" 2>/dev/null
-    gzip -9kf "$d/Packages"
-    echo "  $arch: $(grep -c '^Package:' "$d/Packages" 2>/dev/null || echo 0) package(s)"
+# A .deb straight under pool/ belongs to no component: refuse it rather than
+# guess (putting it in main would offer it to every FPP version).
+STRAY="$(find pool -maxdepth 1 -name '*.deb' | head -1)"
+[ -z "$STRAY" ] || { echo "apt-reindex: $STRAY is in no component: move it under pool/<component>/" >&2; exit 1; }
+COMPONENTS="$(find pool -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | tr '\n' ' ' | sed 's/ *$//')"
+[ -n "$COMPONENTS" ] || COMPONENTS="main"
+echo "==> Re-indexing $REPO  dist=$DIST components=[$COMPONENTS] arches=[$ARCHES]"
+
+# Per-component, per-arch Packages index from that component's own pool
+# directory (Filename paths come out relative to the repo root, e.g.
+# pool/main/n/nocc/...). --multiversion keeps every version in the index so
+# older releases stay installable (rollback).
+rm -rf "dists/$DIST"
+for comp in $COMPONENTS; do
+    for arch in $ARCHES; do
+        d="dists/$DIST/$comp/binary-$arch"
+        mkdir -p "$d"
+        if [ -d "pool/$comp" ]; then
+            dpkg-scanpackages --multiversion --arch "$arch" "pool/$comp" /dev/null > "$d/Packages" 2>/dev/null
+        else
+            : > "$d/Packages"
+        fi
+        gzip -9kf "$d/Packages"
+        echo "  $comp/$arch: $(grep -c '^Package:' "$d/Packages" 2>/dev/null || echo 0) package(s)"
+    done
 done
 
 apt-ftparchive \
@@ -65,7 +85,7 @@ apt-ftparchive \
     -o APT::FTPArchive::Release::Label="$LABEL" \
     -o APT::FTPArchive::Release::Suite="$DIST" \
     -o APT::FTPArchive::Release::Codename="$DIST" \
-    -o APT::FTPArchive::Release::Components="$COMPONENT" \
+    -o APT::FTPArchive::Release::Components="$COMPONENTS" \
     -o APT::FTPArchive::Release::Architectures="$ARCHES" \
     release "$REPO/dists/$DIST" > "$REPO/dists/$DIST/Release"
 
